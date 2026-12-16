@@ -1,5 +1,4 @@
 ﻿Overnight PC Sentinel (pc_watch.py)
-Coded by: Muse Spark (Meta AI assistant)
 Curated by: smallrug2
 License: MIT (see LICENSE file)
 
