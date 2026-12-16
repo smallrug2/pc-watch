@@ -28,6 +28,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+__version__ = "1.1.0"
+
 try:
     import psutil
     HAS_PSUTIL = True
@@ -310,6 +312,7 @@ def snapshot_once(outdir, canary_dir):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Cross-platform system sentinel")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--interval", type=int, default=60,
                    help="Seconds between snapshots")
     p.add_argument("--outdir", default=str(Path.cwd() / "watch-logs"),
