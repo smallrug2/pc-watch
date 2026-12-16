@@ -20,5 +20,4 @@ PLATFORM:
 Windows + Linux: yes (unavailable sensors print SKIP, never crash).
 
 CREDITS:
-- Coded by Muse Spark (Meta AI assistant) for smallrug2's open-source collection.
 - If this script helped you, a star on the repo is appreciated.
