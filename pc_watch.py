@@ -15,6 +15,7 @@
 #
 #   python pc_watch.py --once
 #   python pc_watch.py --interval 60
+#   python pc_watch.py --gui   (optional dashboard, terminal is default)
 #
 # Windows, Linux, macOS. psutil helps a lot but is not required.
 import argparse
@@ -31,7 +32,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __author__ = "smallrug2"
 
 try:
@@ -838,6 +839,155 @@ def snapshot(outdir, canary_dir):
     return snap, row
 
 
+
+# --- optional GUI -------------------------------------------------------
+# Terminal is the default and stays that way. --gui is just a window
+# for people who would rather click Start than type, and to grab the
+# log files without hunting for them. tkinter ships with Python on
+# Windows and macOS; on Linux it is usually python3-tk.
+def _open_path(path):
+    # Each OS has its own "open this" - no shell, just the handler.
+    if os.name == "nt":
+        os.startfile(str(path))  # noqa: S606 - Windows only
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def _count_lines(path):
+    try:
+        with open(path, "rb") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+
+
+def _fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit) if unit != "B" else "%d B" % n
+        n /= 1024.0
+
+
+def run_gui(args):
+    try:
+        import threading
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except ImportError:
+        print("tkinter is not installed, so no GUI. On Debian/Ubuntu: "
+              "sudo apt install python3-tk  (Arch: sudo pacman -S tk)")
+        print("Terminal mode still works: python pc_watch.py --once")
+        return 1
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    stop_flag = threading.Event()
+    state = {"running": False, "started": None, "last": None, "row": {}}
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as e:
+        print("No display available for the GUI (%s)." % e)
+        print("Terminal mode still works: python pc_watch.py --once")
+        return 1
+    root.title("pc_watch %s" % __version__)
+    root.geometry("640x560")
+
+    stats = tk.StringVar(value="not started yet")
+    tk.Label(root, textvariable=stats, justify="left",
+             font=("TkFixedFont", 10)).pack(anchor="w", padx=10, pady=8)
+
+    body = tk.Text(root, height=18, wrap="word")
+    body.pack(fill="both", expand=True, padx=10)
+
+    def refresh_stats():
+        # How much we have actually collected, not just that we ran.
+        snaps = max(0, _count_lines(outdir / "snapshot.csv") - 1)
+        alerts = max(0, _count_lines(outdir / "alerts.csv") - 1)
+        sizes = []
+        for name in ("snapshot.csv", "snapshot.jsonl", "snapshot.txt",
+                     "alerts.csv", "alerts.jsonl"):
+            f = outdir / name
+            if f.exists():
+                sizes.append("%s %s" % (name, _fmt_size(f.stat().st_size)))
+        up = "-"
+        if state["started"]:
+            secs = int(time.time() - state["started"])
+            up = "%dh %02dm %02ds" % (secs // 3600, secs // 60 % 60, secs % 60)
+        stats.set("running: %s   uptime: %s   last collection: %s\n"
+                  "snapshots: %d   alerts: %d\nlogs: %s"
+                  % ("yes" if state["running"] else "no", up,
+                     state["last"] or "-", snaps, alerts,
+                     ", ".join(sizes) or "none yet"))
+        root.after(1000, refresh_stats)
+
+    def show_row(row):
+        body.delete("1.0", "end")
+        for k, v in row.items():
+            body.insert("end", "%s: %s\n" % (k, v))
+
+    def worker():
+        # Same checks as terminal mode, just driven by the buttons.
+        tripped = plant_canaries(args.canary_dir, outdir,
+                                 reset=args.reset_canaries)
+        if tripped:
+            alert(outdir, "CRITICAL", "CANARY TRIPPED: " + ",".join(tripped))
+        previous = None
+        while not stop_flag.is_set():
+            try:
+                snap, row = snapshot(outdir, args.canary_dir)
+                obs = observation(snap)
+                if previous:
+                    for change in diff_observations(previous, obs):
+                        alert(outdir, "ALERT", change)
+                merged = dict(previous or {})
+                merged.update(obs)
+                previous = merged
+                state["row"] = row
+                state["last"] = datetime.now().strftime("%H:%M:%S")
+                root.after(0, show_row, row)
+            except Exception as ex:
+                alert(outdir, "ERR", str(ex))
+            stop_flag.wait(max(5, args.interval))
+        state["running"] = False
+
+    def start():
+        if state["running"]:
+            return
+        stop_flag.clear()
+        state["running"] = True
+        state["started"] = time.time()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def stop():
+        stop_flag.set()
+        state["running"] = False
+
+    def grab(name):
+        f = outdir / name
+        if not f.exists():
+            messagebox.showinfo("pc_watch", "%s does not exist yet - "
+                                "press Start first." % name)
+            return
+        _open_path(f)
+
+    bar = tk.Frame(root)
+    bar.pack(pady=8)
+    for label, fn in (("Start", start), ("Stop", stop),
+                      ("Snapshot CSV", lambda: grab("snapshot.csv")),
+                      ("Snapshot JSONL", lambda: grab("snapshot.jsonl")),
+                      ("Alerts CSV", lambda: grab("alerts.csv")),
+                      ("Log folder", lambda: _open_path(outdir))):
+        ttk.Button(bar, text=label, command=fn).pack(side="left", padx=3)
+
+    refresh_stats()
+    root.mainloop()
+    stop_flag.set()
+    return 0
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Cross-platform system sentinel")
     p.add_argument("--interval", type=int, default=60,
@@ -853,6 +1003,8 @@ def parse_args(argv=None):
                    help="Deliberately re-plant canaries and reset manifest")
     p.add_argument("--update-baseline", action="store_true",
                    help="Accept current observation as the approved baseline")
+    p.add_argument("--gui", action="store_true",
+                   help="Open the optional dashboard (terminal is default)")
     p.add_argument("--version", action="version",
                    version="pc_watch %s" % __version__)
     return p.parse_args(argv)
@@ -860,6 +1012,8 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.gui:
+        return run_gui(args)
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     if not HAS_PSUTIL:
@@ -890,6 +1044,8 @@ def main(argv=None):
     save_baseline(outdir, baseline, obs)
     previous = obs
 
+    print("snapshots saved to: %s" % outdir.resolve())
+    print("  snapshot.csv / snapshot.jsonl / alerts.csv in that folder")
     if args.once:
         for k, v in row.items():
             print("%s: %s" % (k, v[:200]))  # display truncation only
