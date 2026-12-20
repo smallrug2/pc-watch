@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 __author__ = "smallrug2"
 
 try:
@@ -79,13 +79,27 @@ def hosts_path():
 
 
 def log_csv(path, row):
+    """CSV primary, JSONL twin always; plain TXT if CSV unsupported/fails."""
     path = Path(path)
-    new = not path.exists()
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["timestamp"] + list(row.keys()))
-        if new:
-            w.writeheader()
-        w.writerow({"timestamp": ts(), **row})
+    rec = {"timestamp": ts(), **row}
+    try:
+        new = not path.exists()
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rec.keys()))
+            if new:
+                w.writeheader()
+            w.writerow(rec)
+    except Exception:
+        try:
+            with open(path.with_suffix(".txt"), "a", encoding="utf-8") as f:
+                f.write(" | ".join("%s=%s" % kv for kv in rec.items()) + "\n")
+        except Exception:
+            pass
+    try:
+        with open(path.with_suffix(".jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
 
 
 def alert(outdir, level, msg):
