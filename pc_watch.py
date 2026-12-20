@@ -32,7 +32,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 __author__ = "smallrug2"
 
 try:
@@ -98,7 +98,17 @@ def log_csv(path, row):
         pass
 
 
+_last_alert = None
+
+
 def alert(outdir, level, msg):
+    # Same alert back to back is one alert, not fifty. A stuck
+    # condition (canary tripped, Defender off) used to fill the log
+    # every interval; now it logs once until something else happens.
+    global _last_alert
+    if (level, msg) == _last_alert:
+        return
+    _last_alert = (level, msg)
     # Full message to CSV; truncation is display-only.
     log_csv(Path(outdir) / "alerts.csv", {"level": level, "msg": msg})
     print("[%s] %s" % (level, msg[:200]))
@@ -517,29 +527,59 @@ def collect_latency():
 
 
 def collect_drift():
-    # Same idea as autoruns: full sorted list, hashed by the caller.
-    # New task/service = hash changes = worth a look.
+    # Names only, never the volatile stuff. schtasks prints next run
+    # time and status, sc prints state and PID - hash those raw lines
+    # and the hash changes every run, which is how you get a
+    # "tasks/services changed" alert every minute forever. A task or
+    # service appearing, vanishing, or changing start type is the
+    # change worth waking up for, so that is all that goes in.
     bits, errors = [], []
     if os.name == "nt":
-        for label, cmd in (
-                ("schtasks", ["schtasks", "/query", "/fo", "CSV", "/nh"]),
-                ("services", ["sc", "query", "state=", "all"])):
+        try:
+            r = _run(["schtasks", "/query", "/fo", "CSV", "/nh"], 30)
+            if r.returncode == 0:
+                for row in csv.reader(r.stdout.splitlines()):
+                    if row and row[0].strip():
+                        bits.append("task:" + row[0].strip())
+            else:
+                errors.append("schtasks: %s" % r.stderr.strip()[:120])
+        except Exception as e:
+            errors.append("schtasks: %s" % e)
+        # StartMode (Auto/Manual/Disabled) is stable; running state
+        # and PID are not, so they stay out.
+        try:
+            r = _run(["powershell", "-NoProfile", "-Command",
+                      "Get-CimInstance Win32_Service | "
+                      "ForEach-Object { $_.Name + '=' + $_.StartMode }"], 30)
+            names = [l.strip() for l in r.stdout.splitlines() if "=" in l]
+            if r.returncode == 0 and names:
+                bits += ["service:" + n for n in names]
+            else:
+                raise RuntimeError(r.stderr.strip()[:120] or "no output")
+        except Exception:
+            # Older boxes without CIM: names alone still beat noise.
             try:
-                r = _run(cmd, 30)
+                r = _run(["sc", "query", "state=", "all"], 30)
                 if r.returncode == 0:
-                    bits += ["%s:%s" % (label, l.strip())
-                             for l in r.stdout.splitlines() if l.strip()]
+                    for l in r.stdout.splitlines():
+                        if l.strip().upper().startswith("SERVICE_NAME:"):
+                            bits.append("service:" +
+                                        l.split(":", 1)[1].strip())
                 else:
-                    errors.append("%s: %s" % (label, r.stderr.strip()[:120]))
+                    errors.append("services: %s" % r.stderr.strip()[:120])
             except Exception as e:
-                errors.append("%s: %s" % (label, e))
+                errors.append("services: %s" % e)
     elif platform.system() == "Darwin":
         if shutil.which("launchctl"):
             try:
                 r = _run(["launchctl", "list"], 15)
                 if r.returncode == 0:
-                    bits += ["launchd:" + l.strip()
-                             for l in r.stdout.splitlines()[1:] if l.strip()]
+                    # Columns are PID, last exit status, label. The
+                    # first two change constantly; the label is the job.
+                    for l in r.stdout.splitlines()[1:]:
+                        parts = l.split(None, 2)
+                        if len(parts) == 3:
+                            bits.append("launchd:" + parts[2].strip())
             except Exception as e:
                 errors.append("launchctl: %s" % e)
     else:
@@ -548,8 +588,13 @@ def collect_drift():
                 r = _run(["systemctl", "list-unit-files", "--state=enabled",
                           "--no-legend", "--no-pager"], 20)
                 if r.returncode == 0:
-                    bits += ["systemd:" + l.split()[0]
-                             for l in r.stdout.splitlines() if l.strip()]
+                    for l in r.stdout.splitlines():
+                        parts = l.split()
+                        if parts:
+                            # unit + enabled state, nothing volatile
+                            bits.append("systemd:" + parts[0] + "=" +
+                                        (parts[1] if len(parts) > 1
+                                         else "enabled"))
                 else:
                     errors.append("systemctl: %s" % r.stderr.strip()[:120])
             except Exception as e:
@@ -558,14 +603,15 @@ def collect_drift():
             try:
                 r = _run(["crontab", "-l"], 10)
                 if r.returncode == 0:
-                    bits += ["cron:" + l.strip() for l in r.stdout.splitlines()
+                    bits += ["cron:" + " ".join(l.split())
+                             for l in r.stdout.splitlines()
                              if l.strip() and not l.strip().startswith("#")]
             except Exception as e:
                 errors.append("crontab: %s" % e)
         for p in (Path("/etc/crontab"),):
             try:
                 if p.is_file():
-                    bits += ["etc-cron:" + l.strip()
+                    bits += ["etc-cron:" + " ".join(l.split())
                              for l in p.read_text(errors="ignore").splitlines()
                              if l.strip() and not l.strip().startswith("#")]
             except OSError as e:
@@ -575,7 +621,6 @@ def collect_drift():
                       "; ".join(errors) or None)
     return result("UNAVAILABLE", None,
                   "; ".join(errors) or "no tasks/services source")
-
 
 def collect_failed_logins():
     # Best effort only - these logs usually need admin/root.
