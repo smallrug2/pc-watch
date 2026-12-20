@@ -32,7 +32,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 __author__ = "smallrug2"
 
 try:
@@ -992,7 +992,9 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Cross-platform system sentinel")
     p.add_argument("--interval", type=int, default=60,
                    help="Seconds between snapshots")
-    p.add_argument("--outdir", default=str(Path.cwd() / "watch-logs"),
+    # Home, not cwd: scheduled tasks start in System32 on Windows and
+    # can't write there. Logs belong with the user anyway.
+    p.add_argument("--outdir", default=str(Path.home() / "watch-logs"),
                    help="Directory for CSV logs, baseline, manifest, STOP.txt")
     p.add_argument("--canary-dir",
                    default=str(Path.home() / "Documents"),
