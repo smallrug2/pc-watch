@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 __author__ = "smallrug2"
 
 try:
@@ -232,10 +232,10 @@ def collect_temps():
         try:
             for dev in hwmon.iterdir():
                 name_f = dev / "name"
-                if name_f.is_file() and name_f.read_text(errors="ignore").strip() in ("amdgpu", "radeon"):
+                if name_f.is_file() and name_f.read_text(errors="ignore").strip() in ("amdgpu", "radeon", "i915", "xe", "coretemp"):
                     for tf in sorted(dev.glob("temp*_input")):
                         try:
-                            bits.append("amd_%s=%s" % (tf.stem, int(tf.read_text()) // 1000))
+                            bits.append("hwmon_%s_%s=%s" % (name_f.read_text(errors="ignore").strip(), tf.stem, int(tf.read_text()) // 1000))
                         except Exception:
                             pass
         except Exception as e:
