@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 __author__ = "smallrug2"
 
 try:
@@ -213,6 +213,33 @@ def collect_temps():
                 errors.append("nvidia-smi: %s" % (r.stderr.strip() or "no output"))
         except Exception as e:
             errors.append("nvidia-smi: %s" % e)
+    # AMD GPUs: amd-smi / rocm-smi (Linux+Windows), Linux hwmon amdgpu
+    for tool, args in (("amd-smi", ["metric", "--temperature", "--csv"]),
+                       ("rocm-smi", ["--showtemp", "--csv"])):
+        if shutil.which(tool):
+            try:
+                r = subprocess.run([tool] + args, capture_output=True,
+                                   text=True, timeout=30)
+                if r.returncode == 0 and r.stdout.strip():
+                    bits.append("amd_gpu=%s" % r.stdout.strip().replace("\n", "|")[:200])
+                else:
+                    errors.append("%s: %s" % (tool, r.stderr.strip() or "no output"))
+            except Exception as e:
+                errors.append("%s: %s" % (tool, e))
+            break
+    hwmon = Path("/sys/class/hwmon")
+    if hwmon.is_dir():
+        try:
+            for dev in hwmon.iterdir():
+                name_f = dev / "name"
+                if name_f.is_file() and name_f.read_text(errors="ignore").strip() in ("amdgpu", "radeon"):
+                    for tf in sorted(dev.glob("temp*_input")):
+                        try:
+                            bits.append("amd_%s=%s" % (tf.stem, int(tf.read_text()) // 1000))
+                        except Exception:
+                            pass
+        except Exception as e:
+            errors.append("hwmon: %s" % e)
     if bits:
         return result("OK", bits, "; ".join(errors) or None)
     return result("UNAVAILABLE", None, "; ".join(errors) or "no thermal source")
