@@ -1,35 +1,29 @@
-"""pc_watch.py - Cross-platform overnight system sentinel.
-
-By smallrug2. MIT licence.
-
-Purpose: periodic system snapshots (processes, listeners/ports, autoruns
-hash, canary tripwire files, hosts-file hash, USB list, thermals, Defender
-state on Windows) into CSV logs. An approved baseline is persisted in
---outdir/baseline.json across restarts; use --update-baseline to accept a
-new baseline deliberately. Stops when STOP.txt appears in --outdir, or
-use --once for a single snapshot.
-
-Canaries: tripwire files are kept on purpose - they are decoys that warn
-if something deletes, renames, overwrites or encrypts files. Their
-SHA-256 hashes are recorded in --outdir/canary-manifest.json on first
-plant. On every start they are verified BEFORE anything is planted:
-a missing or changed canary is reported and is NOT silently recreated.
-Use --reset-canaries to deliberately re-plant after investigating.
-
-Usage:
-    python pc_watch.py --interval 60 --outdir ./watch-logs
-    python pc_watch.py --once --outdir ./watch-logs
-    python pc_watch.py --interval 30 --canary-dir ./canaries
-    python pc_watch.py --once --reset-canaries
-    python pc_watch.py --once --update-baseline
-
-Platform: Windows + Linux. psutil optional but recommended.
-"""
+# pc_watch.py - smallrug2, MIT
+#
+# Watches a PC overnight and logs what changes: processes, ports,
+# autoruns, hosts file, USB, temps, disk/RAM/CPU, battery, ping,
+# tasks/services, failed logins, GPU. Logs go to CSV and JSONL.
+#
+# The canary files are tripwires on purpose. If something deletes or
+# encrypts them I want to know, so a tripped canary is reported and
+# left alone - never quietly replanted. --reset-canaries replants
+# after you have looked at what happened.
+#
+# Baseline lives in watch-logs/baseline.json so restarting the script
+# does not erase what "normal" looked like. --update-baseline accepts
+# the current state as the new normal. STOP.txt in the outdir stops it.
+#
+#   python pc_watch.py --once
+#   python pc_watch.py --interval 60
+#
+# Windows, Linux, macOS. psutil helps a lot but is not required.
 import argparse
 import csv
 import hashlib
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +31,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.2.3"
+__version__ = "1.3.0"
 __author__ = "smallrug2"
 
 try:
@@ -79,7 +73,8 @@ def hosts_path():
 
 
 def log_csv(path, row):
-    """CSV primary, JSONL twin always; plain TXT if CSV unsupported/fails."""
+    # CSV is the main log. JSONL twin because it is easier to grep
+    # and parse later, TXT only if CSV writing itself fails.
     path = Path(path)
     rec = {"timestamp": ts(), **row}
     try:
@@ -109,14 +104,17 @@ def alert(outdir, level, msg):
 
 
 def result(status, data=None, error=None):
-    """Consistent collector result: errors never pose as observations."""
+    # One shape for every collector. Keeping error separate matters:
+    # "sensor failed" must never look like "nothing changed".
     return {"status": status, "data": data, "error": error}
 
 
-# ---- collectors: each returns result(status, data, error) ----
+# Collectors. Each one returns status/data/error so a broken
+# sensor shows up as an error, not as a fake reading.
 
 def collect_processes():
-    """List of {pid, name} instances. Names with spaces stay whole."""
+    # Keep every instance, and keep names whole - "Docker Desktop.exe"
+    # is one process, not two, and 20 firefox windows is not 1.
     if HAS_PSUTIL:
         try:
             procs, denied = [], 0
@@ -174,7 +172,8 @@ def collect_processes():
 
 
 def collect_listeners():
-    """Complete sorted list of listening TCP endpoints (addr:port)."""
+    # Full list, no trimming here. Truncating before comparing
+    # would hide a new port that lands past the cut-off.
     if not HAS_PSUTIL:
         return result("UNAVAILABLE", None, "listeners need psutil")
     try:
@@ -204,7 +203,8 @@ def collect_net():
 
 
 def collect_temps():
-    """Try every source independently; nvidia-smi is always reachable."""
+    # Try each temp source on its own. One failing (say psutil has
+    # no sensors) should not stop nvidia-smi from being tried.
     bits, errors = [], []
     if HAS_PSUTIL:
         try:
@@ -227,7 +227,8 @@ def collect_temps():
                 errors.append("nvidia-smi: %s" % (r.stderr.strip() or "no output"))
         except Exception as e:
             errors.append("nvidia-smi: %s" % e)
-    # AMD GPUs: amd-smi / rocm-smi (Linux+Windows), Linux hwmon amdgpu
+    # AMD next. amd-smi is the newer tool, rocm-smi the older one,
+    # hwmon covers Linux boxes with neither installed.
     for tool, args in (("amd-smi", ["metric", "--temperature", "--csv"]),
                        ("rocm-smi", ["--showtemp", "--csv"])):
         if shutil.which(tool):
@@ -309,7 +310,8 @@ def collect_defender():
 
 
 def collect_autoruns():
-    """Sorted persistence entries; caller hashes the complete list."""
+    # Sorted so the hash only changes when entries actually change,
+    # not when the OS lists them in a different order.
     bits = []
     if os.name == "nt":
         try:
@@ -355,7 +357,298 @@ def collect_hosts():
         return result("ERROR", None, str(e))
 
 
-# ---- canaries: verify by hash BEFORE planting, never silently recreate ----
+def _run(cmd, timeout=15):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def collect_disk():
+    bits, errors = [], []
+    mounts = []
+    if HAS_PSUTIL:
+        try:
+            mounts = [p.mountpoint for p in psutil.disk_partitions(all=False)]
+        except Exception as e:
+            errors.append("psutil: %s" % e)
+    if not mounts:
+        mounts = [str(Path.home().anchor or "/"), str(Path.home())]
+    for m in sorted(set(mounts)):
+        try:
+            u = shutil.disk_usage(m)
+            bits.append("%s=%.1f%%used,free=%.1fGB" % (
+                m, 100.0 * u.used / u.total if u.total else 0,
+                u.free / 1e9))
+        except OSError as e:
+            errors.append("%s: %s" % (m, e))
+    if bits:
+        return result("OK" if not errors else "PARTIAL", bits,
+                      "; ".join(errors) or None)
+    return result("ERROR", None, "; ".join(errors) or "no disk readable")
+
+
+def collect_ram_cpu():
+    bits, errors = [], []
+    if HAS_PSUTIL:
+        try:
+            bits.append("cpu=%.1f%%" % psutil.cpu_percent(interval=0.2))
+            vm = psutil.virtual_memory()
+            bits.append("ram=%.1f%%,free=%.1fGB" % (vm.percent, vm.available / 1e9))
+            return result("OK", bits)
+        except Exception as e:
+            errors.append("psutil: %s" % e)
+    try:
+        load = os.getloadavg()
+        bits.append("load1=%.2f" % load[0])
+    except (OSError, AttributeError):
+        pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            vals = {}
+            for line in meminfo.read_text(errors="ignore").splitlines():
+                k, _, v = line.partition(":")
+                vals[k.strip()] = v.strip()
+            total = int(vals["MemTotal"].split()[0])
+            avail = int(vals.get("MemAvailable", "0").split()[0])
+            if total:
+                bits.append("ram=%.1f%%,free=%.1fGB" % (
+                    100.0 * (total - avail) / total, avail * 1024 / 1e9))
+        except Exception as e:
+            errors.append("meminfo: %s" % e)
+    if platform.system() == "Darwin" and shutil.which("vm_stat"):
+        try:
+            r = _run(["vm_stat"], 10)
+            if r.returncode == 0:
+                bits.append("vm_stat=ok")
+        except Exception as e:
+            errors.append("vm_stat: %s" % e)
+    if bits:
+        return result("OK" if not errors else "PARTIAL", bits,
+                      "; ".join(errors) or None)
+    return result("UNAVAILABLE", None, "; ".join(errors) or "no cpu/ram source")
+
+
+def collect_battery():
+    if HAS_PSUTIL:
+        try:
+            b = psutil.sensors_battery()
+            if b is not None:
+                return result("OK", ["battery=%.0f%%,ac=%s" % (
+                    b.percent, bool(b.power_plugged))])
+        except Exception:
+            pass
+    base = Path("/sys/class/power_supply")
+    if base.is_dir():
+        bits = []
+        try:
+            for dev in sorted(base.iterdir()):
+                cap, status = dev / "capacity", dev / "status"
+                online = dev / "online"
+                if cap.is_file():
+                    bits.append("%s=%s%%,%s" % (
+                        dev.name, cap.read_text(errors="ignore").strip(),
+                        status.read_text(errors="ignore").strip()
+                        if status.is_file() else "?"))
+                elif online.is_file():
+                    bits.append("%s_online=%s" % (
+                        dev.name, online.read_text(errors="ignore").strip()))
+        except OSError as e:
+            return result("ERROR", None, str(e))
+        if bits:
+            return result("OK", bits)
+        return result("UNAVAILABLE", None, "no battery (desktop/VM)")
+    if platform.system() == "Darwin" and shutil.which("pmset"):
+        try:
+            r = _run(["pmset", "-g", "batt"], 10)
+            if r.returncode == 0 and r.stdout.strip():
+                return result("OK", [r.stdout.strip().replace("\n", "|")[:200]])
+        except Exception as e:
+            return result("ERROR", None, str(e))
+    return result("UNAVAILABLE", None, "no battery source")
+
+
+def _gateway():
+    route = Path("/proc/net/route")
+    if route.is_file():
+        try:
+            for line in route.read_text(errors="ignore").splitlines()[1:]:
+                f = line.split()
+                if len(f) >= 3 and f[1] == "00000000" and f[2] != "00000000":
+                    return ".".join(str(int(f[2][i:i+2], 16))
+                                    for i in (6, 4, 2, 0))
+        except Exception:
+            pass
+    return None
+
+
+def _ping(host):
+    if os.name == "nt":
+        cmd = ["ping", "-n", "1", "-w", "1000", host]
+    elif platform.system() == "Darwin":
+        cmd = ["ping", "-c", "1", "-W", "1000", host]
+    else:
+        cmd = ["ping", "-c", "1", "-W", "1", host]
+    r = _run(cmd, 5)
+    m = re.search(r"time[=<]\s*([\d.]+)\s*ms", r.stdout or "")
+    return float(m.group(1)) if m else None
+
+
+def collect_latency():
+    # One ping each, short timeout. This runs in a loop, so it
+    # must never hang the snapshot waiting on a dead network.
+    bits, errors = [], []
+    if not shutil.which("ping"):
+        return result("UNAVAILABLE", None, "ping not found")
+    for label, host in (("gateway", _gateway()), ("1.1.1.1", "1.1.1.1")):
+        if not host:
+            continue
+        try:
+            ms = _ping(host)
+            if ms is None:
+                errors.append("%s: no reply" % label)
+            else:
+                bits.append("%s=%.1fms" % (label, ms))
+        except Exception as e:
+            errors.append("%s: %s" % (label, e))
+    if bits:
+        return result("OK" if not errors else "PARTIAL", bits,
+                      "; ".join(errors) or None)
+    return result("ERROR", None, "; ".join(errors) or "ping failed")
+
+
+def collect_drift():
+    # Same idea as autoruns: full sorted list, hashed by the caller.
+    # New task/service = hash changes = worth a look.
+    bits, errors = [], []
+    if os.name == "nt":
+        for label, cmd in (
+                ("schtasks", ["schtasks", "/query", "/fo", "CSV", "/nh"]),
+                ("services", ["sc", "query", "state=", "all"])):
+            try:
+                r = _run(cmd, 30)
+                if r.returncode == 0:
+                    bits += ["%s:%s" % (label, l.strip())
+                             for l in r.stdout.splitlines() if l.strip()]
+                else:
+                    errors.append("%s: %s" % (label, r.stderr.strip()[:120]))
+            except Exception as e:
+                errors.append("%s: %s" % (label, e))
+    elif platform.system() == "Darwin":
+        if shutil.which("launchctl"):
+            try:
+                r = _run(["launchctl", "list"], 15)
+                if r.returncode == 0:
+                    bits += ["launchd:" + l.strip()
+                             for l in r.stdout.splitlines()[1:] if l.strip()]
+            except Exception as e:
+                errors.append("launchctl: %s" % e)
+    else:
+        if shutil.which("systemctl"):
+            try:
+                r = _run(["systemctl", "list-unit-files", "--state=enabled",
+                          "--no-legend", "--no-pager"], 20)
+                if r.returncode == 0:
+                    bits += ["systemd:" + l.split()[0]
+                             for l in r.stdout.splitlines() if l.strip()]
+                else:
+                    errors.append("systemctl: %s" % r.stderr.strip()[:120])
+            except Exception as e:
+                errors.append("systemctl: %s" % e)
+        if shutil.which("crontab"):
+            try:
+                r = _run(["crontab", "-l"], 10)
+                if r.returncode == 0:
+                    bits += ["cron:" + l.strip() for l in r.stdout.splitlines()
+                             if l.strip() and not l.strip().startswith("#")]
+            except Exception as e:
+                errors.append("crontab: %s" % e)
+        for p in (Path("/etc/crontab"),):
+            try:
+                if p.is_file():
+                    bits += ["etc-cron:" + l.strip()
+                             for l in p.read_text(errors="ignore").splitlines()
+                             if l.strip() and not l.strip().startswith("#")]
+            except OSError as e:
+                errors.append("crontab file: %s" % e)
+    if bits:
+        return result("OK" if not errors else "PARTIAL", sorted(set(bits)),
+                      "; ".join(errors) or None)
+    return result("UNAVAILABLE", None,
+                  "; ".join(errors) or "no tasks/services source")
+
+
+def collect_failed_logins():
+    # Best effort only - these logs usually need admin/root.
+    # Unreadable is reported as unavailable, not as zero.
+    if os.name == "nt":
+        try:
+            r = _run(["wevtutil", "qe", "Security",
+                      "/q:*[System[(EventID=4625)]]",
+                      "/c:100", "/f:text"], 30)
+            if r.returncode == 0:
+                return result("OK", [str(r.stdout.count("Event ID:"))])
+            return result("UNAVAILABLE", None,
+                          (r.stderr.strip() or "Security log unreadable")[:160])
+        except Exception as e:
+            return result("ERROR", None, str(e))
+    for p in (Path("/var/log/auth.log"), Path("/var/log/secure")):
+        try:
+            if p.is_file():
+                text = p.read_text(errors="ignore")
+                return result("OK", [str(text.count("Failed password")
+                                          + text.count("authentication failure"))])
+        except OSError as e:
+            return result("UNAVAILABLE", None, "%s: %s" % (p, e))
+    if shutil.which("lastb"):
+        try:
+            r = _run(["lastb", "-n", "100"], 10)
+            if r.returncode == 0:
+                lines = [l for l in r.stdout.splitlines()
+                         if l.strip() and not l.startswith("btmp")]
+                return result("OK", [str(len(lines))])
+        except Exception as e:
+            return result("ERROR", None, str(e))
+    return result("UNAVAILABLE", None, "failed-login log not readable")
+
+
+def collect_gpu():
+    bits, errors = [], []
+    if shutil.which("nvidia-smi"):
+        try:
+            r = _run(["nvidia-smi",
+                      "--query-gpu=utilization.gpu,memory.used,memory.total",
+                      "--format=csv,noheader,nounits"], 15)
+            if r.returncode == 0 and r.stdout.strip():
+                for line in r.stdout.strip().splitlines():
+                    f = [x.strip() for x in line.split(",")]
+                    if len(f) >= 3:
+                        bits.append("nvidia=util%s%%,vram%s/%sMiB" % tuple(f[:3]))
+            else:
+                errors.append("nvidia-smi: %s" % (r.stderr.strip() or "no output"))
+        except Exception as e:
+            errors.append("nvidia-smi: %s" % e)
+    for tool, args in (("amd-smi", ["metric", "--usage", "--mem-usage", "--csv"]),
+                       ("rocm-smi", ["--showuse", "--showmeminfo", "vram",
+                                     "--csv"])):
+        if shutil.which(tool):
+            try:
+                r = _run([tool] + args, 20)
+                if r.returncode == 0 and r.stdout.strip():
+                    bits.append("amd=%s" % r.stdout.strip().replace("\n", "|")[:240])
+                else:
+                    errors.append("%s: %s" % (tool, r.stderr.strip() or "no output"))
+            except Exception as e:
+                errors.append("%s: %s" % (tool, e))
+            break
+    if bits:
+        return result("OK" if not errors else "PARTIAL", bits,
+                      "; ".join(errors) or None)
+    return result("UNAVAILABLE", None,
+                  "; ".join(errors) or "no GPU tool (nvidia/amd-smi)")
+
+
+# Canaries. Check the hashes first, plant second - otherwise a
+# restart would replace a deleted canary before anyone noticed.
+
 
 def manifest_path(outdir):
     return Path(outdir) / "canary-manifest.json"
@@ -377,7 +670,8 @@ def save_manifest(outdir, manifest):
 
 
 def verify_canaries(canary_dir, manifest):
-    """Return list of tripped canaries: GONE / CHANGED / UNREADABLE."""
+    # Existence is not enough - an encrypted canary still exists.
+    # Compare the hash.
     tripped = []
     for name, meta in (manifest or {}).get("canaries", {}).items():
         p = Path(canary_dir) / name
@@ -393,12 +687,8 @@ def verify_canaries(canary_dir, manifest):
 
 
 def plant_canaries(canary_dir, outdir, reset=False):
-    """Plant + record manifest. Returns tripped list found before planting.
-
-    First run (no manifest): plant missing, adopt existing, record hashes.
-    Later runs: verify first; tripped canaries are reported and left
-    alone unless reset=True (explicit --reset-canaries).
-    """
+    # First run: plant and record hashes. Later runs: verify only,
+    # unless reset was asked for on purpose.
     canary_dir = Path(canary_dir)
     canary_dir.mkdir(parents=True, exist_ok=True)
     manifest = load_manifest(outdir)
@@ -424,7 +714,7 @@ def check_canaries(canary_dir, outdir):
     return verify_canaries(canary_dir, manifest)
 
 
-# ---- persistent baseline ----
+# Baseline on disk, so a restart does not reset normal.
 
 def baseline_path(outdir):
     return Path(outdir) / "baseline.json"
@@ -447,7 +737,8 @@ def save_baseline(outdir, baseline, previous):
 
 
 def observation(snap):
-    """Comparable, complete observation from a snapshot (OK sensors only)."""
+    # Only sensors that actually worked go in. A dead sensor
+    # leaving a key out is how diffing knows to skip it.
     obs = {}
     if snap["processes"]["status"] in ("OK", "PARTIAL"):
         obs["proc_names"] = sorted({p["name"] for p in snap["processes"]["data"]})
@@ -458,11 +749,15 @@ def observation(snap):
         obs["hosts"] = snap["hosts"]["data"]
     if snap["autoruns"]["status"] == "OK":
         obs["autoruns_hash"] = short_hash("|||".join(snap["autoruns"]["data"]))
+    if snap.get("drift", {}).get("status") in ("OK", "PARTIAL") \
+            and snap["drift"]["data"] is not None:
+        obs["drift_hash"] = short_hash("|||".join(snap["drift"]["data"]))
     return obs
 
 
 def diff_observations(old, new):
-    """Changes between two observations; missing keys = sensor was down."""
+    # Missing key on either side = that sensor was down, skip it
+    # instead of reporting a change that never happened.
     changes = []
     if old is None:
         return changes
@@ -483,13 +778,17 @@ def diff_observations(old, new):
     if "autoruns_hash" in old and "autoruns_hash" in new \
             and old["autoruns_hash"] != new["autoruns_hash"]:
         changes.append("autoruns changed")
+    if "drift_hash" in old and "drift_hash" in new \
+            and old["drift_hash"] != new["drift_hash"]:
+        changes.append("scheduled tasks/services changed")
     return changes
 
 
-# ---- snapshot ----
+# One snapshot = run every collector, write one row.
 
 def snapshot(outdir, canary_dir):
-    """Collect once. Returns (snap, csv_row). Errors stay separate."""
+    # Run everything once, build the log row, keep errors in
+    # their own column where they belong.
     snap = {
         "processes": collect_processes(),
         "listeners": collect_listeners(),
@@ -499,6 +798,13 @@ def snapshot(outdir, canary_dir):
         "hosts": collect_hosts(),
         "usb": collect_usb(),
         "thermals": collect_temps(),
+        "disk": collect_disk(),
+        "ram_cpu": collect_ram_cpu(),
+        "battery": collect_battery(),
+        "latency": collect_latency(),
+        "drift": collect_drift(),
+        "failed_logins": collect_failed_logins(),
+        "gpu": collect_gpu(),
     }
     can = check_canaries(canary_dir, outdir)
     errors = ["%s:%s:%s" % (k, v["status"], v["error"])
@@ -518,6 +824,14 @@ def snapshot(outdir, canary_dir):
         "hosts": snap["hosts"]["data"] or snap["hosts"]["status"],
         "usb": "|".join(snap["usb"]["data"] or []),
         "thermals": ",".join(snap["thermals"]["data"] or []),
+        "disk": "|".join(snap["disk"]["data"] or []),
+        "ram_cpu": ",".join(snap["ram_cpu"]["data"] or []),
+        "battery": "|".join(snap["battery"]["data"] or []),
+        "latency_ms": ",".join(snap["latency"]["data"] or []),
+        "drift_hash": short_hash("|||".join(snap["drift"]["data"]))
+                      if snap["drift"]["data"] is not None else "",
+        "failed_logins": ",".join(snap["failed_logins"]["data"] or []),
+        "gpu": "|".join(snap["gpu"]["data"] or []),
         "errors": "; ".join(errors),
     }
     log_csv(Path(outdir) / "snapshot.csv", row)
